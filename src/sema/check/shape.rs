@@ -6459,10 +6459,12 @@ impl<'p, 's> Checker<'p, 's> {
         if value.is_none() || hir.kind(within).is_function_like() {
             return false;
         }
-        let reference = self.reference_of(file, target);
+        let (reference, bound) = (self.reference_of(file, target), self.bound(file));
         // Lowering numbers expressions in post-order and lowers `target` before `value`, so this range is the subtree of `value`.
+        // It has the names of type queries too, and `this.x` in `typeof this.x` is a qualified name, which nothing matches.
         (target.0 + 1..=value.0).map(ExprId).any(|e| {
-            self.matches(&reference, e)
+            !bound.is_in_type_query(e)
+                && self.matches(&reference, e)
                 && within
                     == hir.find_ancestor(hir.node(e), |n| {
                         n == within || hir.kind(n).is_function_like()

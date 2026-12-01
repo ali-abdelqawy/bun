@@ -164,6 +164,28 @@ impl Reference {
             assigned: usize::MAX,
         }
     }
+
+    /// True if it's the name of a type query: the `QualifiedName` of `typeof a.b`, or the identifier
+    /// `this` of `typeof this`. tsgo tests the kind of the reference's node, and such a name is
+    /// neither an access expression nor the keyword `this`. `x` in `typeof x` is an identifier like
+    /// any other. `bound` is that of its file.
+    fn is_type_query_name(&self, bound: &Bound) -> bool {
+        (self.root == Root::This || !self.path.is_empty())
+            && self.at.is_some()
+            && bound.is_in_type_query(self.at)
+    }
+
+    /// Returns how far the walk for it goes: as far as `of_expression`, unless it's the name of a
+    /// type query. `getTypeAtFlowNode` stops at the start of a function for a property or element
+    /// access expression, and for the keyword `this` outside an arrow function. A name is neither,
+    /// so its walk continues, and `containsMatchingReference` finds no access expression in it.
+    fn crossing(&mut self, bound: &Bound, of_expression: Crossing) -> Crossing {
+        if !self.is_type_query_name(bound) {
+            return of_expression;
+        }
+        self.accesses = 0;
+        Crossing::Yes
+    }
 }
 
 impl PartialEq for Reference {
@@ -2478,30 +2500,33 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `isMatchingReference` of `e` and the first `len` steps of `reference`. The source is the
-    /// reference, or `e` if `is_source`.
-    fn matches_prefix(
+    /// reference, or `e` if `IS_SOURCE`.
+    fn matches_prefix<const IS_SOURCE: bool>(
         &mut self,
         reference: &Reference,
         len: usize,
         e: ExprId,
-        is_source: bool,
     ) -> bool {
         let file = reference.file;
         let hir = self.hir(file);
+        // No source matches a target that is the name of a type query.
+        let is_query_name = IS_SOURCE && reference.is_type_query_name(self.bound(file));
         let (mut at, mut remaining) = (e, len);
         loop {
             // At this point the reference is an assignment, which is only looked through in the
             // target.
-            if !is_source && remaining == reference.assigned {
+            if !IS_SOURCE && remaining == reference.assigned {
                 return false;
             }
             // At this point it's an access, not a `satisfies`, which is only looked through in the
             // source.
-            let is_access = remaining != 0 && !(is_source && remaining == reference.satisfies);
+            let is_access = remaining != 0
+                && !(IS_SOURCE && remaining == reference.satisfies)
+                && !is_query_name;
             match hir.checked_kind(at) {
                 ExprKind::NonNull(x) => at = x,
-                ExprKind::Assign { target, .. } if !is_source => at = target,
-                ExprKind::Satisfies { expr, .. } if is_source => at = expr,
+                ExprKind::Assign { target, .. } if !IS_SOURCE => at = target,
+                ExprKind::Satisfies { expr, .. } if IS_SOURCE => at = expr,
                 ExprKind::Binary {
                     op: BinOp::Comma,
                     right,
@@ -2518,7 +2543,7 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::Index { obj, index, .. } => {
                     // The source's name is resolved first, whatever the target is. The target's
                     // name is resolved only if the source has one.
-                    let source = if is_source {
+                    let source = if IS_SOURCE {
                         self.literal_key(file, index)
                     } else if is_access {
                         self.name_of_step(reference, remaining - 1)
@@ -2530,7 +2555,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     let target = match source {
                         None => None,
-                        Some(_) if is_source => self.name_of_step(reference, remaining - 1),
+                        Some(_) if IS_SOURCE => self.name_of_step(reference, remaining - 1),
                         Some(_) => self.literal_key(file, index),
                     };
                     let is_same_key = if target.is_some() {
@@ -2549,12 +2574,12 @@ impl<'p, 's> Checker<'p, 's> {
                     at = obj;
                 }
                 _ if remaining != 0 => {
-                    if !is_source {
+                    if !IS_SOURCE {
                         self.name_of_step(reference, remaining - 1);
                     }
                     return false;
                 }
-                _ if is_source && reference.satisfies == 0 => return false,
+                _ if IS_SOURCE && (reference.satisfies == 0 || is_query_name) => return false,
                 ExprKind::Ident(name) => {
                     return reference.root == self.root_of_identifier(file, at, name);
                 }
@@ -2569,7 +2594,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isMatchingReference(reference, e)`
     pub(super) fn matches(&mut self, reference: &Reference, e: ExprId) -> bool {
-        self.matches_prefix(reference, reference.path.len(), e, false)
+        self.matches_prefix::<false>(reference, reference.path.len(), e)
     }
 
     /// True if an entry of `flow_loops` pushed when `stack` had `depth` frames is on
@@ -2654,7 +2679,7 @@ impl<'p, 's> Checker<'p, 's> {
         let shortest = len - reference.accesses;
         while len > shortest {
             len -= 1;
-            if self.matches_prefix(reference, len, e, false) {
+            if self.matches_prefix::<false>(reference, len, e) {
                 return true;
             }
         }
@@ -2686,7 +2711,7 @@ impl<'p, 's> Checker<'p, 's> {
             if chain == Chain::No {
                 return false;
             }
-            if self.matches_prefix(reference, reference.path.len(), expression, true) {
+            if self.matches_prefix::<true>(reference, reference.path.len(), expression) {
                 return true;
             }
             if is_parenthesized(hir, expression) {
@@ -3036,6 +3061,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// was stored in a constant.
     pub(super) fn is_constant_reference(&mut self, reference: &Reference) -> bool {
         let file = reference.file;
+        if reference.is_type_query_name(self.bound(file)) {
+            return false;
+        }
         let hir = self.hir(file);
         if !reference.path.is_empty() {
             self.flow_memo.chains_asked_where_they_stand += 1;
@@ -5063,7 +5091,7 @@ impl<'p, 's> Checker<'p, 's> {
         // (`containsMissingType`).
         if reference.accesses != 0
             && self.contains_missing_type(ty)
-            && self.matches_prefix(reference, reference.path.len() - 1, right, false)
+            && self.matches_prefix::<false>(reference, reference.path.len() - 1, right)
         {
             let key = self.get_type_of_expression(file, left);
             if let Some(key) = self.property_name_of_type(key)
@@ -5151,7 +5179,7 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_parenthesized(hir, hir[c].callee)
         {
             let obj = self.reference_candidate(file, obj);
-            if self.matches_prefix(reference, reference.path.len() - 1, obj, false)
+            if self.matches_prefix::<false>(reference, reference.path.len() - 1, obj)
                 && self.atoms().bytes(name) == b"hasOwnProperty"
                 && hir[c].args.len() == 1
                 && let Some(last) = self.name_of_step(reference, reference.path.len() - 1)
@@ -5193,8 +5221,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let sig = match hir.checked_kind(data.callee) {
             // `checkPropertyAccessExpression` of a member of the reference being narrowed: the type
-            // of the object is already available here, and querying it would re-enter.
-            ExprKind::Dot { obj, name, .. } if self.matches(reference, obj) => {
+            // of the object is already available here, and querying it would re-enter. Not for a
+            // reference that tests narrow differently from the object: one with a `satisfies`, or
+            // the name of a type query.
+            ExprKind::Dot { obj, name, .. }
+                if reference.satisfies == usize::MAX
+                    && !reference.is_type_query_name(self.bound(file))
+                    && self.matches(reference, obj) =>
+            {
                 // `links.effectsSignature`: only the first evaluation takes the type of this walk.
                 let known = self.p.effects_signatures.get(&self.task, &(file, call));
                 match known {
@@ -7030,18 +7064,11 @@ impl<'p, 's> Checker<'p, 's> {
             return declared;
         }
         let is_automatic = self.is_automatic_type(declared);
-        let crossing = if !reference.path.is_empty() {
-            // `getTypeAtFlowNode` stops at the start of a function for a property or element access
-            // expression. `a.b` in `typeof a.b` is a qualified name, and continues.
-            if bound.is_in_type_query(e) {
-                reference.accesses = 0;
-                Crossing::Yes
-            } else {
-                Crossing::No
-            }
-        } else {
-            name_crossing
+        let of_expression = match reference.path.is_empty() {
+            true => name_crossing,
+            false => Crossing::No,
         };
+        let crossing = reference.crossing(bound, of_expression);
         let mut initial = declared;
         // `removeOptionalityFromDeclaredType`: `(x: T | undefined = d)` starts without `undefined`.
         if self.p.files.options.strict_null_checks
@@ -7089,9 +7116,14 @@ impl<'p, 's> Checker<'p, 's> {
         let outer = std::mem::replace(&mut self.walk_declared, declared);
         let is_name = walk.reference.path.is_empty() && walk.reference.has_key;
         let begun = (is_name && self.is_automatic_type(declared)).then(|| self.begin_memoizable());
+        // `typeof this` isn't narrowed like `this`, so the two don't share what a walk leaves. A
+        // name with a path is no plain chain: `Reference::crossing`.
         let is_kept = self.reads_types_alone
             && self.flow_memo.far_walk != Some(u32::MAX)
-            && walk.reference.is_plain_chain();
+            && walk.reference.is_plain_chain()
+            && !(walk.reference.path.is_empty()
+                && walk.reference.is_type_query_name(self.bound(file)));
+        debug_assert!(!is_kept || !walk.reference.is_type_query_name(self.bound(file)));
         if begun.is_some() || is_kept {
             walk.marks = Some(self.marks_of_walk());
         }
@@ -7370,8 +7402,9 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return TypeId::AUTO;
         }
-        let reference = self.reference_of(file, e);
-        let mut walk = Walk::new(reference, TypeId::AUTO, initial, Crossing::No);
+        let mut reference = self.reference_of(file, e);
+        let crossing = reference.crossing(self.bound(file), Crossing::No);
+        let mut walk = Walk::new(reference, TypeId::AUTO, initial, crossing);
         self.get_flow_type_of_reference(&mut walk, flow)
     }
 
@@ -7637,9 +7670,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         // Only the direct syntactic parent of `x.push` and `x[n]` counts. `(x.push)(v)` and
-        // `(x[n]) = v` don't qualify.
+        // `(x[n]) = v` don't qualify, and neither does the qualified name in `typeof x.length`.
         match hir.checked_kind(parent) {
-            ExprKind::Dot { obj, name, .. } if obj == root => {
+            ExprKind::Dot { obj, name, .. } if obj == root && !bound.is_in_type_query(parent) => {
                 name == known::length
                     || (name == known::push || name == known::unshift)
                         && !is_parenthesized(hir, parent)
